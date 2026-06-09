@@ -25,7 +25,6 @@ import androidx.core.app.ActivityCompat
 import com.pedro.library.rtsp.RtspOnlyAudio
 import kotlinx.serialization.*
 import kotlinx.serialization.json.*
-import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.RequiresPermission
@@ -33,25 +32,41 @@ import android.bluetooth.BluetoothGattCallback
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothGattCharacteristic
-import android.bluetooth.BluetoothGattDescriptor
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioRecord.RECORDSTATE_RECORDING
+import android.media.MediaRecorder
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import okio.ByteString.Companion.toByteString
 import java.util.UUID
 
 const val REQUEST_CODE = 200
 
 val connectChecker = RtspConnectChecker()
+
+const val SoundUUID = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
+const val CaptionUUID = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
+const val RECORDER_SAMPLERATE = 16000
+const val RECORDER_CHANNELS: Int = 1
+@RequiresApi(Build.VERSION_CODES.S)
+const val RECORDER_AUDIO_ENCODING: Int = AudioFormat.ENCODING_PCM_16BIT
+
 class MainActivity : ComponentActivity() {
 
     val rtspStream = RtspOnlyAudio(connectChecker)
-    private var audioPermissions = arrayOf(android.Manifest.permission.RECORD_AUDIO)
+    private var audioPermissions = arrayOf(Manifest.permission.RECORD_AUDIO)
     @RequiresApi(Build.VERSION_CODES.S)
-    private var bluetoothPermissions = arrayOf(android.Manifest.permission.BLUETOOTH_SCAN)
-    private var bluetoothConnectionPermissions = arrayOf(android.Manifest.permission.BLUETOOTH_CONNECT)
-    private var locationPermissions = arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION)
+    private var bluetoothPermissions = arrayOf(Manifest.permission.BLUETOOTH_SCAN)
+    @RequiresApi(Build.VERSION_CODES.S)
+    private var bluetoothConnectionPermissions = arrayOf(Manifest.permission.BLUETOOTH_CONNECT)
+    private var locationPermissions = arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
     private var micPermissionGranted = false
     private var bluetoothPermissionsGranted = false
     private var bluetoothConnectionPermissionsGranted = false
     private var locationPermissionsGranted = false
-
     lateinit var bluetoothGatt: BluetoothGatt
 
     lateinit var device: BluetoothDevice
@@ -60,17 +75,13 @@ class MainActivity : ComponentActivity() {
 
     @SuppressLint("UnsafeOptInUsageError")
     @Serializable
-    data class SoundType(val type: String, val sound: String)
-
-    @SuppressLint("UnsafeOptInUsageError")
-    @Serializable
-    data class Speech(val type: String, val text: String)
+    data class TextType(val type: String, val text: String, val speaker: String?)
     private val handler = Handler(Looper.getMainLooper())
     private val SCAN_PERIOD: Long = 10000
 
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_SCAN)
-    @RequiresApi(Build.VERSION_CODES.S)
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.layout)
@@ -78,7 +89,8 @@ class MainActivity : ComponentActivity() {
         val bluetoothManager = getSystemService(BLUETOOTH_SERVICE) as BluetoothManager
         val bluetoothAdapter: BluetoothAdapter = bluetoothManager.adapter
         val bluetoothLeScanner = bluetoothAdapter.bluetoothLeScanner
-        val leDeviceListAdapter = LeDeviceListAdapter(applicationContext)
+        LeDeviceListAdapter(applicationContext)
+        val textView: TextView = findViewById(R.id.textView)
         val leScanCallback: ScanCallback = object : ScanCallback() {
             @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
             override fun onScanResult(callbackType: Int, result: ScanResult) {
@@ -86,9 +98,10 @@ class MainActivity : ComponentActivity() {
                 if (result.device != null) {
                     if (result.device.name != null) {
                         if (result.device.name.equals("CGPI")) {
-                            println("Found PI")
+                            textView.text = "PI Connected"
                             device = result.device
                             bluetoothGatt = device.connectGatt(applicationContext, false, gattCallback)
+
                         }
                     }
                 }
@@ -122,31 +135,35 @@ class MainActivity : ComponentActivity() {
 
         scanLeDevice(leScanCallback, bluetoothLeScanner)
 
-        val listen_url = "ws://129.21.81.43:33333/ws"
-        val textView: TextView = findViewById(R.id.textView)
+        val listen_url = "wss://typing-phrase-particular-survival.trycloudflare.com/ws"
+
         val startButton: Button = findViewById(R.id.button2)
         val stopButton: Button = findViewById(R.id.button)
         val scanButton: Button = findViewById(R.id.button3)
+        val reconnectButton: Button = findViewById(R.id.button4)
+
         val client = OkHttpClient()
         val request = Request.Builder().url(listen_url).build()
         val listener = object: com.example.myapplication.WebSocketListener(listen_url) {
             @RequiresApi(Build.VERSION_CODES.TIRAMISU)
             @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
             override fun onMessage(webSocket: WebSocket, text: String) {
-                try {
-                    val deserializedSound = Json.decodeFromString<SoundType>(text)
-                    val message = "[" + deserializedSound.sound + "]"
-                    sendString(bluetoothGatt, message)
-                    println("Websocket Received: [" + deserializedSound.sound + "]")
+                var message = ""
+                var deserializedText = Json.decodeFromString<TextType>(text)
+                if (deserializedText.type.equals("sound")){
+                    message = "[" + deserializedText.text + "]"
+                    sendString(bluetoothGatt, message, SoundUUID)
+                    println("Websocket Received: $message")
+                } else if (deserializedText.type.equals("final") || deserializedText.type.equals("partial")) {
+                    message = "[" + deserializedText.speaker + "]: " + deserializedText.text
+                    sendString(bluetoothGatt, message, CaptionUUID)
+                    println("Websocket Received: $message")
                 }
-                catch (e : Exception){
-                    val deserializedSound = Json.decodeFromString<Speech>(text)
-                    val message = deserializedSound.text
-                    sendString(bluetoothGatt, message)
-                    println("Websocket Received: " + deserializedSound.text)
-                }
+
+
             }
         }
+
        println("Connecting to the server...")
         micPermissionGranted = ActivityCompat.checkSelfPermission(
             applicationContext,
@@ -155,14 +172,23 @@ class MainActivity : ComponentActivity() {
         if (!micPermissionGranted) {
             ActivityCompat.requestPermissions(this, audioPermissions, REQUEST_CODE)
         }
+
+        val audioRecord = initAudioRecorder()
+
+        var websocket = listen(client, request, listener)
+
+        var recordRoutine: Job? = null
+
         startButton.setOnClickListener { v ->
-            startStream()
-            val websocket = listen(client, request, listener)
+            recordRoutine = MainScope().launch {
+                record(websocket, audioRecord)
+            }
         }
         stopButton.setOnClickListener { v ->
-            if(rtspStream.isStreaming){
-                rtspStream.stopStream()
-            }
+            println("Stopping...")
+            stop(audioRecord)
+            recordRoutine?.cancel()
+
         }
         scanButton.setOnClickListener { v ->
             scanLeDevice(leScanCallback, bluetoothLeScanner)
@@ -171,18 +197,19 @@ class MainActivity : ComponentActivity() {
 
     @RequiresPermission(Manifest.permission.BLUETOOTH_SCAN)
     private fun scanLeDevice(leScanCallback: ScanCallback, bluetoothLeScanner: BluetoothLeScanner) {
-        println("Scan Try")
+        val bluetoothStatusText: TextView = findViewById(R.id.textView)
         if (!scanning) { // Stops scanning after a pre-defined scan period.
             handler.postDelayed(@RequiresPermission(Manifest.permission.BLUETOOTH_SCAN) {
                 scanning = false
-                println("Scan Stop")
+                //likely will override pi connected text. Needs testing
+                bluetoothStatusText.text = "Scan Timed Out"
                 bluetoothLeScanner.stopScan(leScanCallback)
             }, SCAN_PERIOD)
             scanning = true
-            println("Scan Start")
+            bluetoothStatusText.text =("Scanning...")
             bluetoothLeScanner.startScan(leScanCallback)
         } else {
-            println("Scan Stop")
+            bluetoothStatusText.text =("Scan Failed")
             scanning = false
             bluetoothLeScanner.stopScan(leScanCallback)
         }
@@ -191,26 +218,34 @@ class MainActivity : ComponentActivity() {
     private fun getIpAddress() : String? {
         val connectivityManager = getSystemService(CONNECTIVITY_SERVICE)
         if (connectivityManager is ConnectivityManager) {
-            var link: LinkProperties = connectivityManager.getLinkProperties(connectivityManager.activeNetwork) as LinkProperties
+            val link: LinkProperties = connectivityManager.getLinkProperties(connectivityManager.activeNetwork) as LinkProperties
             return link.linkAddresses[1].address.hostAddress!!
         }
         return null
     }
-    @RequiresApi(Build.VERSION_CODES.S)
-    fun startStream(){
-        if (!micPermissionGranted){
-            ActivityCompat.requestPermissions(this, audioPermissions, REQUEST_CODE)
+
+    private suspend fun record(webSocket: WebSocket, audioRecord: AudioRecord) {
+        val buf = ByteArray(4096)
+        try {
+            audioRecord.startRecording()
+            while (true) {
+                val byteRead = audioRecord.read(buf, 0, buf.size)
+//                println(buf.toByteString(0, 4096))
+                if (byteRead <= 0)
+                    break
+                webSocket.send(buf.toByteString(0, byteRead))
+                delay(100L)
+            }
+        } catch (e: Exception) {
+            println("Recording Error: $e")
+            stop(audioRecord)
         }
-        if(!rtspStream.isStreaming) {
-            val ip = getIpAddress()
-            if(ip != null) {
-                val url = "rtsp://129.21.81.43:8554/live"
-                rtspStream.prepareAudio()
-                rtspStream.startStream(url)
-            }
-            else {
-                println("IP is NULL")
-            }
+    }
+
+
+    fun stop(audioRecord: AudioRecord) {
+        if (audioRecord.recordingState == RECORDSTATE_RECORDING){
+            audioRecord.stop()
         }
     }
 
@@ -231,8 +266,6 @@ private val gattCallback = object : BluetoothGattCallback() {
     ) {
         if (newState == BluetoothProfile.STATE_CONNECTED) {
             println("Connected!")
-
-            // Step 3: discover services
             gatt.discoverServices()
         } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
             println("Disconnected")
@@ -240,30 +273,30 @@ private val gattCallback = object : BluetoothGattCallback() {
     }
 
     override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-        if (status == BluetoothGatt.GATT_SUCCESS) {
-            println("Services discovered")
-
-            val services = gatt.services
-            services.forEach { service ->
-                println("Service: ${service.uuid}")
-
-                service.characteristics.forEach { char ->
-                    println("  Characteristic: ${char.uuid}")
-                }
-            }
-        }
+//        if (status == BluetoothGatt.GATT_SUCCESS) {
+//            println("Services discovered")
+//
+//            val services = gatt.services
+//            services.forEach { service ->
+//                println("Service: ${service.uuid}")
+//
+//                service.characteristics.forEach { char ->
+//                    println("  Characteristic: ${char.uuid}")
+//                }
+//            }
+//        }
     }
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 @RequiresPermission(Manifest.permission.BLUETOOTH_CONNECT)
-fun sendString(gatt: BluetoothGatt, message: String) {
+fun sendString(gatt: BluetoothGatt, message: String, uuid: String) {
     val service = gatt.getService(
-        UUID.fromString("6e400001-b5a3-f393-e0a9-e50e24dcca9e")
+        UUID.fromString("6E400001-B5A3-F393-E0A9-E50E24DCCA9E")
     ) ?: return
 
     val characteristic = service.getCharacteristic(
-        UUID.fromString("6e400002-b5a3-f393-e0a9-e50e24dcca9e")
+        UUID.fromString(uuid)
     ) ?: return
 
     val data = message.toByteArray(Charsets.UTF_8)
@@ -274,3 +307,45 @@ fun sendString(gatt: BluetoothGatt, message: String) {
         BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
     )
 }
+
+@RequiresApi(Build.VERSION_CODES.S)
+@RequiresPermission(Manifest.permission.RECORD_AUDIO)
+fun initAudioRecorder(): AudioRecord{
+
+    var audioRecord: AudioRecord? = null
+
+    audioRecord = AudioRecord(
+        MediaRecorder.AudioSource.MIC,
+        RECORDER_SAMPLERATE, RECORDER_CHANNELS,
+        RECORDER_AUDIO_ENCODING, 4096
+    )
+
+    return audioRecord
+}
+
+//@Composable
+//fun LongBasicDropdownMenu() {
+//    var expanded by remember { mutableStateOf(false) }
+//    // Placeholder list of 100 strings for demonstration
+//    val menuItemData = List(10) { "Option ${it + 1}" }
+//
+//    Box(
+//        modifier = Modifier
+//            .padding(16.dp)
+//    ) {
+//        IconButton(onClick = { expanded = !expanded }) {
+//
+//        }
+//        DropdownMenu(
+//            expanded = expanded,
+//            onDismissRequest = { expanded = false }
+//        ) {
+//            menuItemData.forEach { option ->
+//                DropdownMenuItem(
+//                    text = { Text(option) },
+//                    onClick = { /* Do something... */ }
+//                )
+//            }
+//        }
+//    }
+//}
